@@ -133,6 +133,14 @@ Hybrid Ubershaders* avoids even the first hitch, at some GPU cost.
 Usually the PS4's hard drive is reading new game data; it's worst in the first minutes of a
 session.
 
+**The sound stutters or repeats.**
+The game is running a little below full speed: when the sound runs out, Dolphin repeats the last
+bit of it. *Settings → System → Audio Sync* (5% by default) plays the sound slightly slower
+instead, which hides small slowdowns. Set it to *10%* for games that hover around 90–95% speed
+(the pitch drops a little while they're slow), or *Off* for Dolphin's original behaviour. A larger
+*Audio Buffer* rides out short hitches. If the game is well below full speed, the sound can't
+keep up: make the game faster (Boost Mode on a PS4 Pro, *Emulated CPU Clock → Auto*).
+
 ## Crashes, freezes and bug reports
 
 **A game freezes or the picture locks up, often while loading.**

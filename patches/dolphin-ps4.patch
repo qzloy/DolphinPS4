@@ -141,6 +141,130 @@ index 04ad967..fe170aa 100644
  if(ANDROID)
    find_package(OpenSLES)
    if(OPENSLES_FOUND)
+diff --git a/Source/Core/AudioCommon/Mixer.cpp b/Source/Core/AudioCommon/Mixer.cpp
+index a57b602..59bb7ae 100644
+--- a/Source/Core/AudioCommon/Mixer.cpp
++++ b/Source/Core/AudioCommon/Mixer.cpp
+@@ -75,9 +75,6 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+   if (!m_mixer->m_config_audio_preserve_pitch && 0 < emulation_speed && emulation_speed != 1.0)
+     in_sample_rate *= emulation_speed;
+ 
+-  const double base = static_cast<double>(1 << GRANULE_FRAC_BITS);
+-  const u32 index_jump = std::lround(base * in_sample_rate / out_sample_rate);
+-
+   // These fade in / out multiplier are tuned to match a constant
+   // fade speed regardless of the input or the output sample rate.
+   const float fade_in_mul = -std::expm1(-DT_s(1.0) / (out_sample_rate * FADE_IN_RC));
+@@ -98,6 +95,33 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+ 
+   m_granule_queue_size.store(buffer_size_granules, std::memory_order_relaxed);
+ 
++  // PS4 port, Audio Sync: play slightly slower while the queue is below half full and slightly
++  // faster above it. A game running a little below full speed then keeps the queue from running
++  // dry (which repeats sound: the stutter) at the cost of a small change in pitch. The rate
++  // follows the queue smoothly (RATE_CONTROL_RC) so that it doesn't warble.
++  const int rate_control_percent =
++      m_rate_control ? s_rate_control_percent.load(std::memory_order_relaxed) : 0;
++  if (rate_control_percent > 0 && out_sample_rate > 0)
++  {
++    constexpr double RATE_CONTROL_RC = 0.3;  // seconds
++    const double target = static_cast<double>(std::max<std::size_t>(buffer_size_granules >> 1, 2));
++    const std::size_t queued = (m_queue_head.load(std::memory_order_acquire) -
++                                m_queue_tail.load(std::memory_order_acquire)) &
++                               GRANULE_QUEUE_MASK;
++    const double error = std::clamp((static_cast<double>(queued) - target) / target, -1.0, 1.0);
++    const double wanted = 1.0 + error * rate_control_percent / 100.0;
++    const double smoothing =
++        -std::expm1(-static_cast<double>(num_samples) / (out_sample_rate * RATE_CONTROL_RC));
++    m_rate_adjust += smoothing * (wanted - m_rate_adjust);
++  }
++  else
++  {
++    m_rate_adjust = 1.0;
++  }
++
++  const double base = static_cast<double>(1 << GRANULE_FRAC_BITS);
++  const u32 index_jump = std::lround(base * in_sample_rate * m_rate_adjust / out_sample_rate);
++
+   while (num_samples-- > 0)
+   {
+     // The indexes for the front and back buffers are offset by 50% of the granule size.
+@@ -317,6 +341,13 @@ void Mixer::PushGBASamples(std::size_t device_number, const s16* samples, std::s
+   }
+ }
+ 
++std::atomic<int> Mixer::s_rate_control_percent{0};
++
++void Mixer::SetRateControlPercent(int percent)
++{
++  s_rate_control_percent.store(std::clamp(percent, 0, 25), std::memory_order_relaxed);
++}
++
+ void Mixer::SetDMAInputSampleRateDivisor(u32 rate_divisor)
+ {
+   m_dma_mixer.SetInputSampleRateDivisor(rate_divisor);
+diff --git a/Source/Core/AudioCommon/Mixer.h b/Source/Core/AudioCommon/Mixer.h
+index aca334b..1034fef 100644
+--- a/Source/Core/AudioCommon/Mixer.h
++++ b/Source/Core/AudioCommon/Mixer.h
+@@ -59,6 +59,12 @@ public:
+   // 54000000 doesn't work here as it doesn't evenly divide with 32000, but 108000000 does
+   static constexpr u64 FIXED_SAMPLE_RATE_DIVIDEND = 54000000 * 2;
+ 
++  // PS4 port (Settings -> System -> Audio Sync): how much slower or faster, in percent, the game's
++  // sound may play to keep the mixer's queue half full. When emulation runs a little below full
++  // speed the sound then plays slightly slower instead of running dry and repeating (the
++  // stutter). 0: off, Dolphin's own behaviour.
++  static void SetRateControlPercent(int percent);
++
+ private:
+   const std::size_t SURROUND_CHANNELS = 6;
+ 
+@@ -103,9 +109,9 @@ private:
+ 
+   public:
+     MixerFifo(Mixer* mixer, u32 sample_rate_divisor,
+-              u32 sample_rate_dividend = FIXED_SAMPLE_RATE_DIVIDEND)
++              u32 sample_rate_dividend = FIXED_SAMPLE_RATE_DIVIDEND, bool rate_control = false)
+         : m_mixer(mixer), m_input_sample_rate_dividend(sample_rate_dividend),
+-          m_input_sample_rate_divisor(sample_rate_divisor)
++          m_input_sample_rate_divisor(sample_rate_divisor), m_rate_control(rate_control)
+     {
+     }
+     void DoState(PointerWrap& p);
+@@ -153,6 +159,12 @@ private:
+     std::atomic<bool> m_queue_looping{false};
+     float m_fade_volume = 1.0;
+ 
++    // Audio Sync (SetRateControlPercent): only the game's own streams (DSP and disc audio) take
++    // part; the Wii Remote speaker, Skylanders portal and GBA streams arrive in bursts.
++    bool m_rate_control;
++    // The current playback rate, smoothed so that the pitch never jumps (1.0: nominal).
++    double m_rate_adjust = 1.0;
++
+     void Enqueue();
+     bool Dequeue(Granule* granule);
+ 
+@@ -165,8 +177,9 @@ private:
+ 
+   void RefreshConfig();
+ 
+-  MixerFifo m_dma_mixer{this, FIXED_SAMPLE_RATE_DIVIDEND / 32000};
+-  MixerFifo m_streaming_mixer{this, FIXED_SAMPLE_RATE_DIVIDEND / 48000};
++  MixerFifo m_dma_mixer{this, FIXED_SAMPLE_RATE_DIVIDEND / 32000, FIXED_SAMPLE_RATE_DIVIDEND, true};
++  MixerFifo m_streaming_mixer{this, FIXED_SAMPLE_RATE_DIVIDEND / 48000, FIXED_SAMPLE_RATE_DIVIDEND,
++                              true};
+   std::array<MixerFifo, 4> m_wiimote_speaker_mixers{
+       MixerFifo{this, FIXED_SAMPLE_RATE_DIVIDEND / 3000},
+       MixerFifo{this, FIXED_SAMPLE_RATE_DIVIDEND / 3000},
+@@ -201,5 +214,7 @@ private:
+   bool m_config_wiimote_routing_enabled = false;
+   std::array<bool, 4> m_config_wiimote_output_enabled{};
+ 
++  static std::atomic<int> s_rate_control_percent;
++
+   Config::ConfigChangedCallbackID m_config_changed_callback_id;
+ };
 diff --git a/Source/Core/AudioCommon/PS4AudioStream.cpp b/Source/Core/AudioCommon/PS4AudioStream.cpp
 new file mode 100644
 index 0000000..f71b74c
@@ -4562,7 +4686,7 @@ index 51c3fff..07e988f 100644
 +  ps4_add_eboot(dolphin-nogui)
 +endif()
 diff --git a/Source/Core/DolphinNoGUI/MainNoGUI.cpp b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
-index 3bf40ea..fc30fe5 100644
+index 3bf40ea..2d14ecf 100644
 --- a/Source/Core/DolphinNoGUI/MainNoGUI.cpp
 +++ b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
 @@ -2,10 +2,17 @@
@@ -4952,9 +5076,9 @@ index 3bf40ea..fc30fe5 100644
 +    // gpu_cmdbuf_mb=<MiB>: Piglet GPU command buffer (too small drops draws, see Piglet.cpp).
 +    ps4_gpu_cmdbuf_mb =
 +        std::max(1, std::atoi(Platform::GetPS4Option("gpu_cmdbuf_mb", "8").c_str()));
-+    // audio_buffer=<ms>: how much sound the mixer keeps queued. When emulation runs below full
-+    // speed it stretches the sound to fill the gaps; a larger buffer makes that smoother (Dolphin's
-+    // default is 80 ms).
++    // audio_buffer=<ms>: how much sound the mixer keeps queued (Dolphin's default is 80 ms). A
++    // larger buffer rides out short hitches; when the queue runs dry the mixer repeats recent sound
++    // (the stutter). audio_sync (PS4Settings) slows the sound slightly to keep it from running dry.
 +    Config::SetBase(Config::MAIN_AUDIO_BUFFER_SIZE,
 +                    std::atoi(Platform::GetPS4Option("audio_buffer", "150").c_str()));
 +    // accurate_fmadds=off: cheaper single-precision multiply-adds in the JIT (Dolphin's
@@ -8631,10 +8755,10 @@ index 0000000..c539699
 +}  // namespace PS4Net
 diff --git a/Source/Core/DolphinNoGUI/PS4Settings.cpp b/Source/Core/DolphinNoGUI/PS4Settings.cpp
 new file mode 100755
-index 0000000..0597c5e
+index 0000000..746fdbd
 --- /dev/null
 +++ b/Source/Core/DolphinNoGUI/PS4Settings.cpp
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,579 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -8646,6 +8770,7 @@ index 0000000..0597c5e
 +#include <map>
 +#include <mutex>
 +
++#include "AudioCommon/Mixer.h"
 +#include "Common/Config/Config.h"
 +#include "Common/Logging/LogManager.h"
 +#include "Core/Config/GraphicsSettings.h"
@@ -8795,6 +8920,11 @@ index 0000000..0597c5e
 +      {"300", "300 ms"}},
 +     "150", false,
 +     "Larger is smoother when a game runs below full speed; smaller has less delay."},
++    {"audio_sync", "Audio Sync", "System",
++     {{"off", "Off"}, {"2", "2%"}, {"5", "5%"}, {"10", "10%"}},
++     "5", true,
++     "When a game runs a little below full speed, plays the sound up to this much slower instead "
++     "of repeating it (the stutter). Larger covers bigger slowdowns, with a lower pitch."},
 +    // Diagnostics
 +    {"diagnostics_all", "All Diagnostics", "Diagnostics", {{"on", "On"}, {"off", "Off"}}, "on",
 +     true, "Every switch below at once. Off: nothing is recorded while you play."},
@@ -9204,6 +9334,8 @@ index 0000000..0597c5e
 +  }
 +  else if (key == "volume")
 +    Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(std::atoi(value.c_str()), 0, 100));
++  else if (key == "audio_sync")
++    Mixer::SetRateControlPercent(value == "off" ? 0 : std::atoi(value.c_str()));
 +}
 +}  // namespace PS4Settings
 diff --git a/Source/Core/DolphinNoGUI/PS4Settings.h b/Source/Core/DolphinNoGUI/PS4Settings.h
